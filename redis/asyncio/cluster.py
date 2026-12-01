@@ -65,6 +65,7 @@ from redis.asyncio.connection import (
     Connection,
     ConnectionPoolInterface,
     SSLConnection,
+    _read_blocking_response,
     parse_url,
 )
 from redis.asyncio.lock import Lock
@@ -177,6 +178,7 @@ from redis.typing import (
 from redis.utils import (
     SENTINEL,
     SSL_AVAILABLE,
+    _blocking_read_timeout,
     check_protocol_version,
     command_text,
     deprecated_args,
@@ -2794,26 +2796,21 @@ class ClusterNode:
     async def parse_response(
         self, connection: Connection, command: str, **kwargs: Any
     ) -> Any:
-        # Extract blocking timeout for blocking commands (BLPOP, BRPOP, etc.)
-        # This ensures the socket timeout is long enough to wait for the
-        # blocking command's timeout
-        # Default None means "no blocking override" so read_response falls
-        # back to connection.socket_timeout. This differs from the sync client,
-        # where the default is SENTINEL and timeout=None means block forever.
-        blocking_timeout = kwargs.pop("_blocking_timeout", None)
-        # Redis timeout=0 means block indefinitely on the server. Async
-        # Connection.read_response treats timeout=None as "use socket_timeout"
-        # and timeout=math.inf as "block with no timeout", so map 0 -> inf.
-        if blocking_timeout == 0:
-            blocking_timeout = math.inf
+        read_timeout = SENTINEL
+        if "_blocking_timeout" in kwargs:
+            read_timeout = _blocking_read_timeout(
+                connection.socket_timeout, kwargs.pop("_blocking_timeout")
+            )
         try:
             if NEVER_DECODE in kwargs:
                 response = await connection.read_response(disable_decoding=True)
                 kwargs.pop(NEVER_DECODE)
                 if command == "INFO":
                     response = decode_info(response, self.get_encoder())
+            elif read_timeout is SENTINEL:
+                response = await connection.read_response()
             else:
-                response = await connection.read_response(timeout=blocking_timeout)
+                response = await _read_blocking_response(connection, read_timeout)
         except ResponseError:
             if EMPTY_RESPONSE in kwargs:
                 return kwargs[EMPTY_RESPONSE]

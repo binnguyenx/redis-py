@@ -52,6 +52,33 @@ from importlib import metadata
 # sentinels, and compare it by identity only (`is` / `is not`).
 SENTINEL = object()
 
+
+def _blocking_read_timeout(
+    socket_timeout: float | None, server_timeout: object
+) -> float | None | object:
+    """Return the client read deadline for a blocking command such as BRPOP.
+
+    The server answers a blocking command only once its own ``server_timeout``
+    expires, so reading with just ``socket_timeout`` fails whenever
+    ``socket_timeout`` is shorter (#2807). The deadline is the server timeout
+    plus ``socket_timeout``, which leaves the configured network allowance for
+    the reply to arrive.
+
+    Returns ``SENTINEL`` when the connection's ``socket_timeout`` applies
+    unchanged, ``None`` to wait without a deadline, or a number of seconds.
+    """
+    if server_timeout is SENTINEL or server_timeout is None or socket_timeout is None:
+        return SENTINEL
+    try:
+        server_timeout = float(server_timeout)
+    except (TypeError, ValueError):
+        return SENTINEL
+    if server_timeout == 0:
+        # The server blocks until data arrives, so the client must too.
+        return None
+    return max(socket_timeout, server_timeout + socket_timeout)
+
+
 # Weak values: a context stays cached only while a live connection holds it.
 _SHARED_SSL_CONTEXTS: "weakref.WeakValueDictionary[Any, ssl.SSLContext]" = (
     weakref.WeakValueDictionary()

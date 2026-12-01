@@ -91,6 +91,7 @@ from redis.typing import (
 )
 from redis.utils import (
     SENTINEL,
+    _blocking_read_timeout,
     _set_info_logger,
     check_protocol_version,
     command_text,
@@ -1017,26 +1018,21 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
 
     def parse_response(self, connection, command_name, **options):
         """Parses a response from the Redis server"""
-        # Extract blocking timeout for blocking commands (BLPOP, BRPOP, etc.)
-        # This ensures the socket timeout is long enough to wait for the
-        # blocking command's timeout
-        # Default SENTINEL means "no blocking override" so read_response uses
-        # the configured socket_timeout. Unlike async, timeout=None here means
-        # block forever (settimeout(None)), so Redis timeout=0 maps to None.
-        blocking_timeout = options.pop("_blocking_timeout", SENTINEL)
-        # When the Redis server is told to block indefinitely (timeout=0),
-        # the client must also wait indefinitely rather than issuing a
-        # zero-second socket read.
-        if blocking_timeout == 0:
-            blocking_timeout = None
+        read_timeout = SENTINEL
+        if "_blocking_timeout" in options:
+            read_timeout = _blocking_read_timeout(
+                connection.socket_timeout, options.pop("_blocking_timeout")
+            )
         try:
             if NEVER_DECODE in options:
                 response = connection.read_response(disable_decoding=True)
                 options.pop(NEVER_DECODE)
                 if command_name == "INFO":
                     response = decode_info(response, self.get_encoder())
+            elif read_timeout is SENTINEL:
+                response = connection.read_response()
             else:
-                response = connection.read_response(timeout=blocking_timeout)
+                response = connection.read_response(timeout=read_timeout)
         except ResponseError:
             if EMPTY_RESPONSE in options:
                 return options[EMPTY_RESPONSE]

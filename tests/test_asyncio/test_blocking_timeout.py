@@ -1,55 +1,82 @@
-"""Unit tests for async blocking-command timeout mapping.
+"""Blocking commands whose server timeout exceeds socket_timeout (#2807)."""
 
-These do not require a live Redis server.
-"""
-
-import math
-from unittest.mock import AsyncMock, MagicMock
+import asyncio
+import time
 
 import pytest
 
 import redis.asyncio as redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
+
+SOCKET_TIMEOUT = 0.5
+KEY = "blocking-timeout"
 
 
-@pytest.mark.asyncio
-async def test_async_parse_response_maps_zero_blocking_timeout_to_math_inf():
-    """Redis timeout=0 must block indefinitely on async reads.
+@pytest.mark.onlynoncluster
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("protocol", [2, 3])
+class TestBlockingTimeoutLongerThanSocketTimeout:
+    async def _client(self, create_redis, protocol, **kwargs):
+        kwargs.setdefault("socket_timeout", SOCKET_TIMEOUT)
+        return await create_redis(protocol=protocol, decode_responses=True, **kwargs)
 
-    Async Connection.read_response treats:
-      - None as \"use socket_timeout\"
-      - math.inf as \"no timeout\"
-    so parse_response must map _blocking_timeout=0 to math.inf, not None.
-    """
-    conn = MagicMock()
-    conn.read_response = AsyncMock(return_value=None)
+    async def test_brpop_waits_for_server_timeout(self, create_redis, protocol):
+        r = await self._client(create_redis, protocol)
+        start = time.monotonic()
+        assert await r.brpop(KEY, timeout=1) is None
+        assert time.monotonic() - start >= 1
+        assert await r.echo("AAA") == "AAA"
 
-    client = redis.Redis(connection_pool=MagicMock())
-    result = await client.parse_response(conn, "BLPOP", _blocking_timeout=0)
+    async def test_blocking_commands_wait_for_server_timeout(
+        self, create_redis, protocol
+    ):
+        r = await self._client(create_redis, protocol)
+        assert await r.blpop(KEY, timeout=1) is None
+        assert await r.brpoplpush(KEY, "dst", timeout=1) is None
+        assert await r.blmove(KEY, "dst", timeout=1) is None
+        assert await r.blmpop(1, 1, KEY, direction="LEFT") is None
+        assert await r.echo("AAA") == "AAA"
 
-    assert result is None
-    conn.read_response.assert_awaited_once_with(timeout=math.inf)
+    async def test_brpop_zero_timeout_waits_past_socket_timeout(
+        self, create_redis, protocol
+    ):
+        r = await self._client(create_redis, protocol)
+        pusher = await self._client(create_redis, protocol, flushdb=False)
 
+        async def push_later():
+            await asyncio.sleep(2 * SOCKET_TIMEOUT)
+            await pusher.rpush(KEY, "v")
 
-@pytest.mark.asyncio
-async def test_async_parse_response_forwards_positive_blocking_timeout():
-    conn = MagicMock()
-    conn.read_response = AsyncMock(return_value=None)
+        task = asyncio.create_task(push_later())
+        try:
+            assert tuple(await r.brpop(KEY, timeout=0)) == (KEY, "v")
+        finally:
+            await task
+        assert await r.echo("AAA") == "AAA"
 
-    client = redis.Redis(connection_pool=MagicMock())
-    await client.parse_response(conn, "BLPOP", _blocking_timeout=5)
+    async def test_late_reply_closes_connection(self, create_redis, protocol):
+        # A single connection so the next command reads from the same socket.
+        r = await self._client(
+            create_redis,
+            protocol,
+            single_connection_client=True,
+            retry=Retry(NoBackoff(), 0),
+        )
+        sleeper = await self._client(
+            create_redis, protocol, flushdb=False, socket_timeout=10
+        )
 
-    conn.read_response.assert_awaited_once_with(timeout=5)
+        # Freeze the server past the client deadline (1 s + SOCKET_TIMEOUT),
+        # so BRPOP's nil reply arrives after the client has given up.
+        async def freeze_server():
+            await asyncio.sleep(0.2)
+            await sleeper.execute_command("DEBUG", "SLEEP", 2)
 
-
-@pytest.mark.asyncio
-async def test_async_parse_response_without_blocking_timeout_uses_default():
-    conn = MagicMock()
-    conn.read_response = AsyncMock(return_value=b"OK")
-
-    client = redis.Redis(connection_pool=MagicMock())
-    # Use a command without a response callback so the raw value is returned.
-    result = await client.parse_response(conn, "CUSTOMCMD")
-
-    assert result == b"OK"
-    # No override: default None -> read_response falls back to socket_timeout.
-    conn.read_response.assert_awaited_once_with(timeout=None)
+        task = asyncio.create_task(freeze_server())
+        try:
+            with pytest.raises(redis.TimeoutError):
+                await r.brpop(KEY, timeout=1)
+        finally:
+            await task
+        assert await r.echo("AAA") == "AAA"

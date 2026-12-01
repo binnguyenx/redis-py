@@ -176,6 +176,28 @@ def add_debug_log_for_connection_failure(
         )
 
 
+async def _read_blocking_response(
+    connection: "AbstractConnection", read_timeout: float | None
+):
+    """Read the reply to a blocking command such as BRPOP.
+
+    ``read_timeout`` comes from ``redis.utils._blocking_read_timeout``, and
+    ``None`` waits without a deadline. ``read_response(timeout=...)`` returns
+    ``None`` and keeps the connection when a caller-supplied timeout expires,
+    which is wrong here: the server's reply is still in flight and would be
+    read as the reply to the next command. So an expiry closes the connection
+    and raises ``TimeoutError``, as a ``socket_timeout`` expiry does.
+    """
+    if read_timeout is None:
+        return await connection.read_response(timeout=math.inf)
+    try:
+        async with async_timeout(read_timeout):
+            return await connection.read_response(timeout=math.inf)
+    except asyncio.TimeoutError:
+        await connection.disconnect(nowait=True)
+        raise TimeoutError(f"Timeout reading from {connection._host_error()}") from None
+
+
 class ConnectCallbackProtocol(Protocol):
     def __call__(self, connection: "AbstractConnection"): ...
 
